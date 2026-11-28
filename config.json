@@ -2,7 +2,7 @@
   "name": "HW Health",
   "shortName": "hwhealth",
   "version": "1.1.0",
-  "author": "HenryTech",
+  "author": " BarakShakel; enhanced by Tech-Werkz",
   "description": "Advanced hardware health monitoring plugin.",
   "hasAdminPanel": false,
   "homepage": "https://github.com/Tech-Werkz/MeshCentral-HWHealth",
@@ -14,5 +14,5 @@
     "url": "https://github.com/Tech-Werkz/MeshCentral-HWHealth.git"
   },
   "versionHistoryUrl": "https://api.github.com/repos/Tech-Werkz/MeshCentral-HWHealth/tags",
-  "meshCentralCompat": ">=1.1.54"
+  "meshCentralCompat": ">=1.3.1"
 }
