@@ -2,18 +2,18 @@
 
 module.exports.hwhealth = function (parent) {
     var obj = {};
-    obj.parent = parent;
-    obj.meshServer = parent.parent;
-    
+    obj.parent = parent;                    // MeshCentral's plugin handler
+    obj.meshServer = parent.parent;         // the MeshCentral server
+
     // Functions exposed to the frontend browser (MeshCentral serializes them with toString, so each one
     // must be self-contained and call the others through pluginHandler.hwhealth.<fn>)
     obj.exports = ['onDeviceRefreshEnd', 'buildTab', 'loadHealthData', 'loadHealthError', 'renderHealthData',
-                   'elCan', 'requestAccess', 'recheckAccess', 'accessGate', 'onAccess'];
+                   'elCan', 'requestAccess', 'accessGate', 'showTab', 'hideTab', 'onAccess'];
 
     obj.server_startup = function () {
         console.log('HW Health plugin loaded on server.');
-        if (!obj.registerPermissions()) console.log('HW Health: no plugin permission API (registerPermissions); limited to full administrators');
-        else console.log('HW Health: plugin permissions registered; ' + obj.describePermissionApi());
+        if (!obj.registerPermissions()) console.log('HW Health: this MeshCentral has no plugin permission API; limited to full administrators');
+        else console.log('HW Health: plugin permissions registered');
     };
 
     // ==========================================
@@ -30,122 +30,88 @@ module.exports.hwhealth = function (parent) {
     // pluginaction -> permission key (browser-originated actions only)
     obj.ACTION_PERMISSION = { getHealth: 'runScan' };
 
+    // Text that came from a browser or an agent is cut down before it is logged or sent on.
+    function safe(s, n) { return String(s == null ? '' : s).replace(/[^\x20-\x7E]/g, '?').substring(0, n || 120); }
+    function clip(s, n) { return String(s == null ? '' : s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').substring(0, n); }
+
     obj.registerPermissions = function () {
         if (obj._permsRegistered) return true;
-        var cands = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
-        for (var i = 0; i < cands.length; i++) {
-            if (cands[i] != null && typeof cands[i].registerPermissions == 'function') {
-                try { cands[i].registerPermissions('hwhealth', obj.PERMISSIONS); obj._permsRegistered = true; return true; }
-                catch (e) { console.log('HW Health: could not register plugin permissions: ' + (e.message || e)); }
-            }
-        }
-        return false;
-    };
-
-    obj.permissionCall = function (user, ctx) {
-        if (typeof obj.getAccessPermissions == 'function') {           // attached to the plugin object
-            obj._permMode = 'plugin object: getAccessPermissions(user, context)';
-            return Promise.resolve(obj.getAccessPermissions(user, ctx));
-        }
-        var hosts = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
-        for (var i = 0; i < hosts.length; i++) {
-            var host = hosts[i];
-            if (host == null || typeof host.getAccessPermissions != 'function') continue;
-            var src = ''; try { src = Function.prototype.toString.call(host.getAccessPermissions); } catch (e) { }
-            var m = src.match(/^[^(]*\(\s*([A-Za-z_$][\w$]*)/);
-            var takesName = (m != null) && /^(plugin|pluginname|plugin_name|pluginid|shortname|name|id)$/i.test(m[1]);
-            obj._permMode = takesName ? 'plugin handler: getAccessPermissions(pluginName, user, context)' : 'plugin handler: getAccessPermissions(user, context)';
-            return Promise.resolve(takesName ? host.getAccessPermissions('hwhealth', user, ctx) : host.getAccessPermissions(user, ctx));
-        }
-        return null;                                                    // no permission API in this MeshCentral
-    };
-
-    obj.describePermissionApi = function () {                           // one startup log line
-        if (typeof obj.getAccessPermissions == 'function') return 'getAccessPermissions on the plugin object';
-        var hosts = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
-        for (var i = 0; i < hosts.length; i++) {
-            if (hosts[i] != null && typeof hosts[i].getAccessPermissions == 'function') {
-                var src = ''; try { src = Function.prototype.toString.call(hosts[i].getAccessPermissions).split('\n')[0].substring(0, 120); } catch (e) { }
-                return 'getAccessPermissions on the plugin handler: ' + src;
-            }
-        }
-        return 'no getAccessPermissions found';
+        if (typeof parent.registerPermissions != 'function') return false;
+        try { parent.registerPermissions('hwhealth', obj.PERMISSIONS); obj._permsRegistered = true; return true; }
+        catch (e) { console.log('HW Health: could not register plugin permissions: ' + safe(e && e.message ? e.message : e, 200)); return false; }
     };
 
     obj._decisionLogged = {};
-    obj.logDecision = function (granted, user, key, ctx, detail) {
+    obj.logDecision = function (granted, user, key, nodeid, detail) {
         try {
-            var k = (granted ? 'g|' : 'd|') + (user && user._id) + '|' + key + '|' + (ctx && ctx.nodeid), now = Date.now();
-            if (obj._decisionLogged[k] != null && (now - obj._decisionLogged[k]) < (granted ? 300000 : 60000)) return;
+            var now = Date.now(), k = (granted ? 'g|' : 'd|') + safe(user && user._id) + '|' + safe(key, 40) + '|' + safe(nodeid);
+            var last = obj._decisionLogged[k];
+            if (last != null && (now - last) < (granted ? 300000 : 60000)) return;
+            if (last == null) {                                         // new key: keep the table small
+                var ks = Object.keys(obj._decisionLogged);
+                if (ks.length > 1000) {
+                    ks.forEach(function (x) { if ((now - obj._decisionLogged[x]) > 300000) delete obj._decisionLogged[x]; });
+                    if (Object.keys(obj._decisionLogged).length > 1000) obj._decisionLogged = {};
+                }
+            }
             obj._decisionLogged[k] = now;
-            console.log('HW Health: permission "' + key + '" ' + (granted ? 'granted to ' : 'refused for ') + (user && (user.name || user._id)) +
-                ' (siteadmin=' + (user && user.siteadmin) + ') on ' + (ctx && (ctx.nodeid || ctx.meshid)) + ' - ' + detail + ' [' + (obj._permMode || 'no API') + ']');
+            console.log('HW Health: permission "' + safe(key, 40) + '" ' + (granted ? 'granted to ' : 'refused for ') + safe(user && (user.name || user._id)) +
+                ' (siteadmin=' + safe(user && user.siteadmin, 12) + ') on ' + safe(nodeid) + ' - ' + safe(detail, 200));
         } catch (e) { }
     };
 
-    // Resolves true / false. Fails closed.
+    // Resolves true / false. Fails closed. MeshCentral's own check lets full administrators through;
+    // everybody else needs an explicit grant (the default is denied).
     obj.canUse = function (user, key, ctx) {
         try {
             if (user == null) return Promise.resolve(false);
-            var call = obj.permissionCall(user, ctx);
-            if (call == null) {
+            if (typeof parent.getAccessPermissions != 'function') {
                 var admin = ((user.siteadmin >>> 0) === 0xFFFFFFFF);
-                obj.logDecision(admin, user, key, ctx, 'no plugin permission API; only full administrators are allowed');
+                obj.logDecision(admin, user, key, ctx && ctx.nodeid, 'no plugin permission API; only full administrators are allowed');
                 return Promise.resolve(admin);
             }
-            return call.then(function (has) {
-                var allowed = false, what;
-                if (typeof has == 'function') { var r = has(key); allowed = (r === true); what = 'the permission check returned ' + String(r); }
-                else if (has != null && typeof has == 'object') { var r2 = has[key]; allowed = (r2 === true); what = 'the permission object has ' + key + ' = ' + String(r2); }
-                else what = 'getAccessPermissions returned ' + String(has);
-                obj.logDecision(allowed, user, key, ctx, what);
+            return Promise.resolve(parent.getAccessPermissions('hwhealth', user, ctx)).then(function (has) {
+                var allowed = (typeof has == 'function') && (has(key) === true);
+                obj.logDecision(allowed, user, key, ctx && ctx.nodeid, allowed ? 'permission granted' : 'permission not granted');
                 return allowed;
-            }).catch(function (e) { obj.logDecision(false, user, key, ctx, 'permission check threw: ' + ((e && e.message) || e)); return false; });
-        } catch (e) { obj.logDecision(false, user, key, ctx, 'permission check threw: ' + ((e && e.message) || e)); return Promise.resolve(false); }
+            }).catch(function (e) { obj.logDecision(false, user, key, ctx && ctx.nodeid, 'permission check threw: ' + safe(e && e.message ? e.message : e, 150)); return false; });
+        } catch (e) { obj.logDecision(false, user, key, ctx && ctx.nodeid, 'permission check threw: ' + safe(e && e.message ? e.message : e, 150)); return Promise.resolve(false); }
     };
 
-    // The user must also have MeshCentral rights on the device. Fails closed (no function / error / 0 = no).
-    obj.hasNodeRights = function (user, command, grandparent) {
-        try {
-            if (command == null || command.nodeid == null) return false;
-            if (grandparent != null && typeof grandparent.GetNodeRights == 'function') return (grandparent.GetNodeRights(user, command.meshid, command.nodeid) != 0);
-        } catch (e) { }
-        return false;
-    };
-
-    // Answer for the browser: which permissions this user has on this device.
-    obj.sendAccess = function (myparent, command, grandparent) {
-        var ctx = { nodeid: command.nodeid, meshid: command.meshid };
-        var rights = obj.hasNodeRights(myparent.user, command, grandparent);
-        var keys = Object.keys(obj.PERMISSIONS);
-        return Promise.all(keys.map(function (k) { return rights ? obj.canUse(myparent.user, k, ctx) : Promise.resolve(false); })).then(function (r) {
-            var allowed = {}; keys.forEach(function (k, i) { allowed[k] = r[i]; });
-            try { myparent.ws.send(JSON.stringify({ action: 'plugin', plugin: 'hwhealth', method: 'onAccess', nodeid: command.nodeid, allowed: allowed })); } catch (e) { }
+    // The device the browser means, if this user has MeshCentral rights on it. The device group is taken from
+    // MeshCentral's own record of the device, never from the browser (a mesh id sent by the browser could point at
+    // a group the user belongs to and make a device in another group look allowed). Resolves null on any doubt.
+    obj.getNode = function (myparent, grandparent, nodeid) {
+        return new Promise(function (resolve) {
+            try {
+                if (typeof nodeid != 'string' || nodeid.length < 8 || nodeid.length > 128) return resolve(null);
+                if (grandparent == null || typeof grandparent.GetNodeWithRights != 'function') return resolve(null);
+                grandparent.GetNodeWithRights(myparent.domain, myparent.user, nodeid, function (node, rights) {
+                    resolve((node != null && rights != 0 && typeof node.meshid == 'string') ? { nodeid: nodeid, meshid: node.meshid } : null);
+                });
+            } catch (e) { resolve(null); }
         });
     };
 
-    // Gate in front of the handler (the original handler is obj._serveraction below).
-    obj.serveraction = function (command, myparent, grandparent) {
-        if (command == null || command.plugin !== 'hwhealth') return;
-        // Agent traffic has no user: results travel agent -> server -> the session that asked.
-        if (myparent == null || myparent.user == null) return obj._serveraction(command, myparent, grandparent);
-        if (command.pluginaction == 'checkAccess') return obj.sendAccess(myparent, command, grandparent);
-        var ctx = { nodeid: command.nodeid, meshid: command.meshid };
-        var perm = obj.ACTION_PERMISSION[command.pluginaction];
-        // Fail closed: a browser session may only send known, gated actions (this also stops a user
-        // from forging 'healthData' / 'healthError' messages to another session).
-        if (perm == null) {
-            obj.logDecision(false, myparent.user, String(command.pluginaction), ctx, 'unknown action from a browser session');
-            return Promise.resolve();
-        }
-        if (!obj.hasNodeRights(myparent.user, command, grandparent)) {
-            obj.logDecision(false, myparent.user, perm, ctx, 'no MeshCentral rights on the device (or rights check unavailable)');
-            return obj.sendAccess(myparent, command, grandparent);
-        }
-        return obj.canUse(myparent.user, perm, ctx).then(function (ok) {
-            if (ok) { try { obj._serveraction(command, myparent, grandparent); } catch (e) { console.log('HW Health: serveraction error: ', e); } return; }
-            return obj.sendAccess(myparent, command, grandparent);          // refused: the tab learns it has no access
+    // Which plugin permissions this user has on this device: { nodeid, allowed: { key: true/false } }
+    obj.authorize = function (myparent, grandparent, nodeid) {
+        var user = myparent.user, keys = Object.keys(obj.PERMISSIONS);
+        var echo = (typeof nodeid == 'string') ? nodeid.substring(0, 128) : null;
+        return obj.getNode(myparent, grandparent, nodeid).then(function (n) {
+            if (n == null) {
+                obj.logDecision(false, user, 'access', nodeid, 'no MeshCentral rights on the device, no such device, or rights check unavailable');
+                var none = {}; keys.forEach(function (k) { none[k] = false; });
+                return { nodeid: echo, allowed: none };
+            }
+            return Promise.all(keys.map(function (k) { return obj.canUse(user, k, { nodeid: n.nodeid, meshid: n.meshid }); })).then(function (r) {
+                var allowed = {}; keys.forEach(function (k, i) { allowed[k] = (r[i] === true); });
+                return { nodeid: n.nodeid, allowed: allowed };
+            });
         });
+    };
+
+    obj.send = function (ws, msg) {
+        try { msg.action = 'plugin'; msg.plugin = 'hwhealth'; ws.send(JSON.stringify(msg)); } catch (e) { }
     };
 
     // ==========================================
@@ -167,30 +133,47 @@ module.exports.hwhealth = function (parent) {
         ph._accessAsked = { nodeid: currentNode._id, t: now };
         var ws = (typeof meshserver != 'undefined' && meshserver != null) ? meshserver : ((typeof server != 'undefined' && server != null) ? server : null);
         if (ws == null) return;
-        ws.send({ action: 'plugin', plugin: 'hwhealth', pluginaction: 'checkAccess', nodeid: currentNode._id, meshid: currentNode.meshid });
+        ws.send({ action: 'plugin', plugin: 'hwhealth', pluginaction: 'checkAccess', nodeid: currentNode._id });
     };
 
-    obj.recheckAccess = function () {
-        var ph = pluginHandler.hwhealth;
-        ph._accessAsked = null; ph.access = null; ph.accessGate();
-        return false;
-    };
-
-    // True when the tab may be drawn; otherwise draws a notice.
+    // True when the tab may be drawn. Without a permission for this device the tab is not shown at all:
+    // it is only added to the device's Plugins page once the server has said yes.
     obj.accessGate = function () {
         var ph = pluginHandler.hwhealth;
-        if (!Q('pluginHwHealth')) return false;
-        var a = ph.access, known = (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id);
-        var any = known && Object.keys(a.allowed).some(function (k) { return a.allowed[k] === true; });
-        if (any) { if (Q('hwhealthNotice')) QH('pluginHwHealth', ''); return true; }
-        var key = known ? 'denied' : 'checking';
-        if (!Q('hwhealthNotice') || Q('hwhealthNotice').getAttribute('data-k') != key) {
-            QH('pluginHwHealth', '<div id=hwhealthNotice data-k=' + key + ' style="padding:18px 14px;opacity:.85">' +
-                (known ? 'You do not have permission to use this plugin for this device. Ask a MeshCentral administrator to grant it in the permissions dialog. <a href=# onclick="return pluginHandler.hwhealth.recheckAccess()">Check again</a>'
-                       : 'Checking permissions&hellip;') + '</div>');
-        }
-        if (!known) ph.requestAccess();
+        if (typeof currentNode == 'undefined' || currentNode == null) return false;
+        if (ph.elCan('runScan')) { ph.showTab(); return (Q('pluginHwHealth') != null); }
+        var a = ph.access, known = (a != null && a.nodeid == currentNode._id);
+        ph.hideTab(known);                                              // a known refusal may also leave an emptied Plugins page
+        if (!known) ph.requestAccess();                                 // no answer yet: ask, show nothing meanwhile
         return false;
+    };
+
+    // Adds the tab to the device's Plugins page. MeshCentral then also shows its top-level "Plugins" tab.
+    obj.showTab = function () {
+        if (Q('pluginHwHealth')) return;
+        pluginHandler.registerPluginTab({ tabTitle: 'HW Health', tabId: 'pluginHwHealth' });
+        // MeshCentral only hides the other plugin pages when a tab is clicked, so a tab that appears in the
+        // middle of a session must not draw itself over the page that is already open.
+        var hd = Q('p19ph-pluginHwHealth');
+        if (hd != null && !hd.classList.contains('on')) QV('pluginHwHealth', false);
+    };
+
+    // Removes the tab again. MeshCentral has no call for that, so the two elements that registerPluginTab
+    // created are removed by hand. The top-level "Plugins" tab goes away when no plugin tab is left.
+    // leave = true: the user was refused, so if the open Plugins page is now empty, go back to the device summary.
+    obj.hideTab = function (leave) {
+        var hd = Q('p19ph-pluginHwHealth'), pg = Q('pluginHwHealth');
+        if (hd == null && pg == null) return;
+        var wasOn = (hd != null && hd.classList.contains('on'));
+        if (hd != null && hd.parentNode) hd.parentNode.removeChild(hd);
+        if (pg != null && pg.parentNode) pg.parentNode.removeChild(pg);
+        var heads = Q('p19headers'), rest = heads ? heads.querySelectorAll('span') : [];
+        if (rest.length == 0) {
+            QV('MainDevPlugins', false);
+            if (leave && typeof xxcurrentView != 'undefined' && xxcurrentView == 19 && typeof go == 'function') go(10);
+        } else if (wasOn) {
+            pluginHandler.callPluginPage(rest[0].id.replace('p19ph-', ''), rest[0]);   // another plugin's tab takes over
+        }
     };
 
     // The server's answer. Rebuilds the tab only when the answer changed.
@@ -198,15 +181,16 @@ module.exports.hwhealth = function (parent) {
         var ph = pluginHandler.hwhealth, prev = ph.access;
         ph.access = { nodeid: message.nodeid, allowed: message.allowed || {} };
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
+        var granted = (ph.access.allowed.runScan === true);
         var same = prev != null && prev.nodeid == ph.access.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(ph.access.allowed);
-        if (same && (Q('hwhealthShell') || Q('hwhealthNotice'))) return;           // unchanged: leave the tab alone
-        // A permission is gone: forget the running scan and the kept result, remove the tab content
-        if (ph.access.allowed.runScan !== true) { window.hwhealthPending = null; window.hwhealthCache = null; }
+        if (same && (granted ? Q('hwhealthShell') : !Q('pluginHwHealth'))) return;   // unchanged: leave the tab alone
+        // A permission is gone: forget the running scan and the kept result (the tab itself is removed by buildTab)
+        if (!granted) { window.hwhealthPending = null; window.hwhealthCache = null; }
         if (Q('hwhealthShell')) QH('pluginHwHealth', '');
         ph.buildTab();
     };
 
-    // Draws the tab (only if access is allowed). Called on every refresh and when the answer changes.
+    // Shows and draws the tab if access is allowed, hides it otherwise. Called on every refresh and when the answer changes.
     obj.buildTab = function () {
         var ph = pluginHandler.hwhealth;
         if (!ph.accessGate()) return;
@@ -286,16 +270,14 @@ module.exports.hwhealth = function (parent) {
                             action: 'plugin', 
                             plugin: 'hwhealth', 
                             pluginaction: 'getHealth', 
-                            nodeid: currentNode._id,
-                            meshid: currentNode.meshid
+                            nodeid: currentNode._id
                         });
                     } else if (typeof server !== 'undefined' && server != null) {
                         server.send({ 
                             action: 'plugin', 
                             plugin: 'hwhealth', 
                             pluginaction: 'getHealth', 
-                            nodeid: currentNode._id,
-                            meshid: currentNode.meshid
+                            nodeid: currentNode._id
                         });
                     } else {
                         throw new Error("WebSocket object not found.");
@@ -328,19 +310,21 @@ module.exports.hwhealth = function (parent) {
         if (typeof currentNode === 'undefined' || currentNode == null) return;
         if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
 
-        pluginHandler.registerPluginTab({ tabTitle: 'HW Health', tabId: 'pluginHwHealth' });
-
         var ph = pluginHandler.hwhealth;
 
-        // Re-check the permission regularly while the tab exists, so a grant or a revoke works without a page reload.
+        // Re-check the permission regularly while a Windows device page is open, also while the tab is hidden,
+        // so a grant makes the tab appear and a revoke makes it disappear without a page reload.
         if (!window.hwhealthAccessTimer) {
             window.hwhealthAccessTimer = setInterval(function () {
                 var p = pluginHandler.hwhealth;
-                if (!p || typeof currentNode === 'undefined' || currentNode == null || !Q('pluginHwHealth')) return;
+                if (!p || typeof currentNode === 'undefined' || currentNode == null) return;
+                if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
+                if (typeof xxcurrentView !== 'undefined' && (xxcurrentView < 10 || xxcurrentView >= 20)) return;
                 p.requestAccess();
             }, 10000);
         }
 
+        // The tab is added by buildTab, and only when the server has allowed it for this device.
         ph.requestAccess();
         ph.buildTab();
     };
@@ -399,7 +383,7 @@ module.exports.hwhealth = function (parent) {
         h += '<div><b>Battery:</b> ' + esc(d.batterySummary) + '</div>';
         if (d.batteryHealthStatus) {
             var colors = { Excellent: '#5cb85c', Good: '#5cb85c', Degraded: '#f0ad4e', Poor: '#d9534f' };
-            var col = colors[d.batteryHealthStatus] || 'inherit';
+            var col = colors.hasOwnProperty(d.batteryHealthStatus) ? colors[d.batteryHealthStatus] : 'inherit';
             h += '<div><b>Battery Health:</b> ' + esc(d.batteryHealth)
               + ' <span style="color:' + col + '; font-weight:bold;">(' + esc(d.batteryHealthStatus) + ')</span>'
               + (d.batteryWear ? ' &nbsp;|&nbsp; Wear: ' + esc(d.batteryWear) : '')
@@ -442,8 +426,10 @@ module.exports.hwhealth = function (parent) {
         if (statusEl) statusEl.innerText = 'Failed to load hardware data.';
         
         if (summaryEl) {
-            var errorText = (msg && msg.message) ? msg.message : 'Unknown error occurred.';
-            summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> ' + String(errorText).replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</span>';
+            // The message may come from an agent: it is set as text, never as HTML
+            summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> <span id="hwhealthErrText"></span></span>';
+            var et = document.getElementById('hwhealthErrText');
+            if (et) et.textContent = (msg && msg.message) ? String(msg.message) : 'Unknown error occurred.';
         }
     };
 
@@ -451,66 +437,97 @@ module.exports.hwhealth = function (parent) {
     // Part 2: Server-Side Code (Message Routing)
     // ==========================================
 
-    // The original handler. It is only reached through the permission gate (obj.serveraction above)
-    // for browser sessions, and directly for agent traffic.
-    obj._serveraction = function(command, myparent, grandparent) {
-        if (command.plugin !== 'hwhealth') return;
+    // Scans that were started for a session and not answered yet: 'nodeid|sessionid' -> { t, userid }.
+    // An agent can only answer a request that was really made, once, for the session that made it.
+    var SCAN_TTL = 120000;
+    obj._pending = {};
 
-        var sessionid = null;
+    // Browser session -> agent. Only reached after the permission gate.
+    obj.startScan = function (myparent, nodeid) {
+        var web = obj.meshServer.webserver, ws = myparent.ws, now = Date.now();
+        var sessionid = ws.sessionId;                                   // the session that really asked, never one named in the message
+        var agent = (web.wsagents != null) ? web.wsagents[nodeid] : null;
+        if (agent == null) { obj.send(ws, { method: 'loadHealthError', nodeid: nodeid, message: 'Agent is offline or disconnected.' }); return; }
+
+        var key = nodeid + '|' + sessionid, p = obj._pending[key];
+        if (p != null && (now - p.t) < SCAN_TTL) { obj.send(ws, { method: 'loadHealthError', nodeid: nodeid, message: 'A scan is already running for this device.' }); return; }
+        var ks = Object.keys(obj._pending);
+        if (ks.length > 200) ks.forEach(function (k) { if ((now - obj._pending[k].t) >= SCAN_TTL) delete obj._pending[k]; });
+
+        obj._pending[key] = { t: now, userid: myparent.user._id };
         try {
-            sessionid = myparent.ws.sessionId;
-        } catch (e) {}
-
-        var currentSessionid = command.sessionid || sessionid;
-
-        switch (command.pluginaction) {
-            
-            // Route request from Admin UI to Remote Agent
-            case 'getHealth':
-                var agent = obj.meshServer.webserver.wsagents[command.nodeid];
-                if (agent != null) {
-                    agent.send(JSON.stringify({
-                        action: 'plugin',
-                        plugin: 'hwhealth',
-                        pluginaction: 'getHealth',
-                        sessionid: currentSessionid,
-                        nodeid: command.nodeid
-                    }));
-                } else {
-                    if (currentSessionid && obj.meshServer.webserver.wssessions2 && obj.meshServer.webserver.wssessions2[currentSessionid]) {
-                        obj.meshServer.webserver.wssessions2[currentSessionid].send(JSON.stringify({
-                            action: 'plugin',
-                            plugin: 'hwhealth',
-                            method: 'loadHealthError',
-                            message: 'Agent is offline or disconnected.',
-                            nodeid: command.nodeid
-                        }));
-                    }
-                }
-                break;
-
-            // Route response from Remote Agent back to Admin UI
-            case 'healthData':
-            case 'healthError':
-                var targetSessionid = command.sessionid;
-                var response = {
-                    action: 'plugin',
-                    plugin: 'hwhealth',
-                    method: command.pluginaction === 'healthData' ? 'loadHealthData' : 'loadHealthError',
-                    data: command.data,
-                    message: command.message,
-                    nodeid: command.nodeid
-                };
-                
-                if (targetSessionid && obj.meshServer.webserver.wssessions2 && obj.meshServer.webserver.wssessions2[targetSessionid]) {
-                    try {
-                        obj.meshServer.webserver.wssessions2[targetSessionid].send(JSON.stringify(response));
-                    } catch (e) {
-                        console.log('HW Health routing error:', e);
-                    }
-                }
-                break;
+            agent.send(JSON.stringify({ action: 'plugin', plugin: 'hwhealth', pluginaction: 'getHealth', sessionid: sessionid, nodeid: nodeid }));
+        } catch (e) {
+            delete obj._pending[key];
+            obj.send(ws, { method: 'loadHealthError', nodeid: nodeid, message: 'Could not reach the agent.' });
         }
+    };
+
+    // What the browser may receive from an agent: known fields only, short strings, known values for the two enums.
+    var HEALTH_FIELDS = { computerName: 200, manufacturer: 200, model: 200, serialNumber: 200, biosVersion: 200, cpuName: 200, cpuLoad: 20, cpuTemp: 20,
+        memorySummary: 100, batterySummary: 100, batteryHealth: 200, batteryWear: 20, batteryHealthStatus: 20, batteryCapacity: 100,
+        pendingReboot: 10, bitlockerStatus: 60, diskHealth: 4000, hdsentinel: 8000, collectedAt: 30 };
+    var HEALTH_ENUMS = { batteryHealthStatus: ['Excellent', 'Good', 'Degraded', 'Poor', 'Unknown'], pendingReboot: ['Yes', 'No'] };
+    obj.cleanHealth = function (d) {
+        if (d == null || typeof d != 'object' || Array.isArray(d)) return null;
+        var out = {};
+        Object.keys(HEALTH_FIELDS).forEach(function (k) {
+            var v = d[k];
+            if (typeof v != 'string' && typeof v != 'number') return;
+            v = clip(v, HEALTH_FIELDS[k]);
+            if (HEALTH_ENUMS[k] && HEALTH_ENUMS[k].indexOf(v) < 0) return;
+            out[k] = v;
+        });
+        return out;
+    };
+
+    // Agent -> browser session. The device is the agent's own identity (not a field of the message) and the
+    // answer is only delivered to the session that asked for it, once.
+    obj.fromAgent = function (command, agent) {
+        var nodeid = agent && agent.dbNodeKey, action = command.pluginaction, sessionid = command.sessionid;
+        if (typeof nodeid != 'string' || typeof sessionid != 'string') return;
+        if (action !== 'healthData' && action !== 'healthError') return;
+
+        var key = nodeid + '|' + sessionid, p = obj._pending[key];
+        if (p == null) return;                                          // nobody asked: drop it
+        delete obj._pending[key];
+        if ((Date.now() - p.t) >= SCAN_TTL) return;
+
+        var web = obj.meshServer.webserver, ws = (web.wssessions2 != null) ? web.wssessions2[sessionid] : null;
+        if (ws == null || ws.userid !== p.userid) return;               // the session is gone, or is not the asker's
+
+        if (action == 'healthData') {
+            var data = obj.cleanHealth(command.data);
+            if (data == null) obj.send(ws, { method: 'loadHealthError', nodeid: nodeid, message: 'The agent returned data in an unexpected format.' });
+            else obj.send(ws, { method: 'loadHealthData', nodeid: nodeid, data: data });
+        } else {
+            obj.send(ws, { method: 'loadHealthError', nodeid: nodeid, message: clip(command.message, 2000) });
+        }
+    };
+
+    // Browser session -> this plugin. Everything a browser can do ends here, behind the permission gate.
+    obj.fromBrowser = function (command, myparent, grandparent) {
+        var action = command.pluginaction;
+        // Fail closed: a browser may only send these two actions (this also stops forged 'healthData' / 'healthError').
+        if (action !== 'checkAccess' && action !== 'getHealth') {
+            obj.logDecision(false, myparent.user, action, command.nodeid, 'unknown action from a browser session');
+            return Promise.resolve();
+        }
+        return obj.authorize(myparent, grandparent, command.nodeid).then(function (a) {
+            if (action == 'getHealth' && a.allowed[obj.ACTION_PERMISSION[action]] === true) return obj.startScan(myparent, a.nodeid);
+            // 'checkAccess', or a refused request: the tab learns what it may do
+            obj.send(myparent.ws, { method: 'onAccess', nodeid: a.nodeid, allowed: a.allowed });
+        });
+    };
+
+    // MeshCentral calls this for every 'plugin' message of a browser or an agent.
+    obj.serveraction = function (command, myparent, grandparent) {
+        try {
+            if (command == null || command.plugin !== 'hwhealth') return;
+            // A session object without a user is an agent (browser sessions always have one).
+            if (myparent == null || myparent.user == null) return obj.fromAgent(command, myparent);
+            return Promise.resolve(obj.fromBrowser(command, myparent, grandparent)).catch(function (e) { console.log('HW Health: error: ' + safe(e && e.message ? e.message : e, 200)); });
+        } catch (e) { console.log('HW Health: error: ' + safe(e && e.message ? e.message : e, 200)); }
     };
 
     return obj;

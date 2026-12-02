@@ -12,34 +12,58 @@ var obj = this;
 var scanBusy = false;
 var scanStart = 0;
 
+// Optional integrity pin for the HDSentinel download: the SHA-256 (64 hex characters) of the hdsentinel_pro_portable.zip
+// you have vetted. Leave it empty to accept whatever the vendor serves. When set, a download with another hash is deleted and not run.
+var HDS_ZIP_SHA256 = '';
+
+/** Escapes a value for use inside a single-quoted PowerShell string */
+function psq(v) {
+    return String(v).replace(/'/g, "''");
+}
+
+/** C:\Program Files\SIDC (administrator-only: standard users cannot create, replace or swap files here) */
+function sidcDir() {
+    return (process.env['SystemDrive'] || 'C:') + '\\Program Files\\SIDC';
+}
+
 /**
- * Main consoleaction handler - receives commands routed from the server
+ * Folder for the temporary script and the battery report. A service running as SYSTEM must not use the shared
+ * Windows temp folder for this: any local user can create files there under names this plugin uses, and could
+ * swap a script before PowerShell reads it or turn a delete into a delete of another file.
+ * Falls back to TEMP only if the private folder cannot be created (an agent that is not an administrator,
+ * where TEMP is that user's own).
+ */
+function workDir() {
+    try {
+        var fs = require('fs');
+        var base = sidcDir();
+        var dir = base + '\\hwhealth_run';
+        if (!fs.existsSync(base)) { fs.mkdirSync(base); }
+        if (!fs.existsSync(dir)) { fs.mkdirSync(dir); }
+        return dir;
+    } catch (e) {
+        return process.env['TEMP'];
+    }
+}
+
+/**
+ * Main consoleaction handler.
+ * Only requests that the MeshCentral server sent after its own HW Health permission check are accepted.
+ * Everything else reaches this function with a user behind it and did not pass that check:
+ *  - typed in the device console: the arguments carry the parsed command line (args['_'])
+ *  - routed straight from a browser: the server adds the user's rights / user id to the message
+ *  - sent through a tunnel: there is no control channel to the server to answer on
  */
 function consoleaction(args, rights, sessionid, parent) {
+    if (args == null) { return; }
+    if (typeof args['_'] !== 'undefined') { return 'HW Health cannot be used from the console.'; }
+    if (rights != null || args.rights != null || args.userid != null || args.username != null || args.fromSessionid != null) { return; }
+    if (parent == null || typeof parent.SendCommand !== 'function') { return; }
+    if (args.pluginaction !== 'getHealth') { return; }
+    if (typeof args.sessionid !== 'string' || typeof args.nodeid !== 'string' || args.sessionid.length > 256 || args.nodeid.length > 256) { return; }
+
     mesh = parent;
-
-    // Get the requested plugin action.
-    var fnname = null;
-    if (typeof args['_'] != 'undefined') {
-        fnname = args['_'][1];
-    } else if (args.pluginaction) {
-        fnname = args.pluginaction;
-    }
-
-    if (fnname == null) {
-        return;
-    }
-
-    // Use the provided session ID or the current session.
-    var currentSessionid = args.sessionid || sessionid;
-
-    switch (fnname) {
-        case 'getHealth':
-            doGetHealth(currentSessionid, args.nodeid);
-            break;
-        default:
-            break;
-    }
+    doGetHealth(args.sessionid, args.nodeid);
 }
 
 /**
@@ -58,7 +82,7 @@ function runPowerShell(command, callback) {
         var psArgs = null;
         try {
             fs = require('fs');
-            tmpFile = process.env['TEMP'] + '\\hwhealth_' + Date.now() + '_' + Math.floor(Math.random() * 100000) + '.ps1';
+            tmpFile = workDir() + '\\hwhealth_' + Date.now() + '_' + Math.floor(Math.random() * 1000000000) + '.ps1';
             fs.writeFileSync(tmpFile, command);
             psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmpFile];
         } catch (e) {
@@ -74,7 +98,7 @@ function runPowerShell(command, callback) {
         var child = require('child_process').execFile(
             process.env['windir'] + '\\system32\\WindowsPowerShell\\v1.0\\powershell.exe',
             psArgs,
-            { cwd: process.env['TEMP'] },
+            { cwd: workDir() },
             function(err, stdout, stderr) {
                 Xerr = err;
                 Xstdout = stdout;
@@ -125,11 +149,10 @@ function getBatteryHealth(callback) {
     var psBattery =
     "$ErrorActionPreference = 'Stop'; " +
     "$r = @{ batteryHealth = ''; batteryWear = ''; batteryHealthStatus = 'Unknown'; batteryCapacity = '' }; " +
+    "$rp = Join-Path '" + psq(workDir()) + "' ('battery-report-' + [guid]::NewGuid().ToString('N') + '.html'); " +
     "try { " +
-        "$rp = Join-Path $env:TEMP 'battery-report.html'; " +
-        "powercfg /batteryreport /output $rp | Out-Null; " +
+        "& (Join-Path $env:windir 'System32\\powercfg.exe') /batteryreport /output $rp | Out-Null; " +
         "$bhtml = Get-Content $rp -Raw; " +
-        "Remove-Item $rp -Force; " +
         "$dm = [regex]::Match($bhtml, '(?is)DESIGN CAPACITY</span>\\s*</td>\\s*<td[^>]*>\\s*([\\d,]+)\\s*mWh'); " +
         "$fm = [regex]::Match($bhtml, '(?is)FULL CHARGE CAPACITY</span>\\s*</td>\\s*<td[^>]*>\\s*([\\d,]+)\\s*mWh'); " +
         "if ($dm.Success -and $fm.Success) { " +
@@ -141,7 +164,8 @@ function getBatteryHealth(callback) {
             "$r.batteryCapacity = 'Full ' + $full + ' / Design ' + $design + ' mWh'; " +
             "if ($h -ge 90) { $r.batteryHealthStatus = 'Excellent' } elseif ($h -ge 80) { $r.batteryHealthStatus = 'Good' } elseif ($h -ge 70) { $r.batteryHealthStatus = 'Degraded' } else { $r.batteryHealthStatus = 'Poor' }; " +
         "} else { $r.batteryHealth = 'Unable to extract battery capacity from the report' }; " +
-    "} catch { $r.batteryHealth = 'Error: ' + $_.Exception.Message }; " +
+    "} catch { $r.batteryHealth = 'Error: ' + $_.Exception.Message } " +
+    "finally { Remove-Item $rp -Force -ErrorAction SilentlyContinue }; " +
     "$r | ConvertTo-Json -Compress";
 
     runPowerShell(psBattery, function (err, stdout, stderr) {
@@ -213,25 +237,32 @@ function doGetHealth(sessionid, nodeid) {
     "$diskHealth = if ($disks) { ($disks | ForEach-Object { 'Disk ' + $_.DeviceID + ': ' + $_.FriendlyName + ' | Media Type: ' + $_.MediaType }) -join [Environment]::NewLine } else { 'Unknown' }; " +
 
     // HDSentinel installation paths.
-    "$hdsBasePath = 'C:\\Program Files\\SIDC'; " +
+    "$hdsBasePath = '" + psq(sidcDir()) + "'; " +
     "$hdsPath = Join-Path $hdsBasePath 'hdsentinel_pro_portable'; " +
     "$hdsZip = Join-Path $hdsBasePath 'hdsentinel_pro_portable.zip'; " +
     "$hdsUrl = 'https://www.harddisksentinel.com/hdsentinel_pro_portable.zip'; " +
+    "$hdsPin = '" + (/^[0-9a-fA-F]{64}$/.test(HDS_ZIP_SHA256) ? HDS_ZIP_SHA256 : '') + "'; " +
+    "$hdsError = $null; " +
 
     // Download HDSentinel if it is not installed, but never block the full scan for it.
     "if (-not (Test-Path $hdsPath)) { " +
         "try { " +
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " +
             "if (-not (Test-Path $hdsBasePath)) { New-Item -ItemType Directory -Path $hdsBasePath -Force | Out-Null }; " +
             "Invoke-WebRequest -Uri $hdsUrl -OutFile $hdsZip -UseBasicParsing -ErrorAction Stop; " +
+            // Optional pin: a download that does not match is deleted and never run.
+            "if ($hdsPin -and ((Get-FileHash -Path $hdsZip -Algorithm SHA256).Hash -ne $hdsPin)) { Remove-Item $hdsZip -Force; throw 'the download does not match the pinned SHA-256' }; " +
             "if (Test-Path $hdsZip) { " +
                 "Expand-Archive -Path $hdsZip -DestinationPath $hdsPath -Force; " +
                 "Remove-Item $hdsZip -Force; " +
             "}; " +
-        "} catch { } " +
+        "} catch { $hdsError = $_.Exception.Message } " +
     "}; " +
 
-    // Kill any leftover HDSentinel process from a previous run so it cannot lock or rewrite the report.
-    "Get-Process HDSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " +
+    // Kill a leftover HDSentinel process of this plugin's own copy (a previous run), so it cannot lock or rewrite the report.
+    // Only processes started from that folder: an installed Hard Disk Sentinel on the machine is left alone.
+    "$killHds = { Get-Process -Name HDSentinel -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($hdsPath, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue }; " +
+    "& $killHds; " +
 
     // Generate a new HDSentinel report, but time out after a short wait so a broken install cannot stall the whole scan.
     "$hdsExe = Join-Path $hdsPath 'HDSentinel.exe'; " +
@@ -251,11 +282,11 @@ function doGetHealth(sessionid, nodeid) {
             "if ($hdsReport) { Start-Sleep -Milliseconds 800; $hdsReport = Get-ChildItem -Path $hdsDataFolder -Filter '*PRO_report.txt' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 } " +
         "} catch { $hdsReport = $null }; " +
         // Always stop HDSentinel afterwards so it never lingers.
-        "Get-Process HDSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue " +
+        "& $killHds " +
     "}; " +
 
     // Read the important HDSentinel report lines.
-    "$hdsSummary = if ($hdsReport) { (Get-Content -Path $hdsReport.FullName | Select-String 'Physical Disk|Hard Disk Serial Number|Health') -join [Environment]::NewLine } else { 'HDSentinel report not found' }; " +
+    "$hdsSummary = if ($hdsReport) { (Get-Content -Path $hdsReport.FullName | Select-String 'Physical Disk|Hard Disk Serial Number|Health') -join [Environment]::NewLine } elseif ($hdsError) { 'HDSentinel not available: ' + $hdsError } else { 'HDSentinel report not found' }; " +
 
     // Prepare the final result object (null-safe casts for values that can be empty).
     "$result = @{ " +
@@ -318,8 +349,8 @@ function doGetHealth(sessionid, nodeid) {
                 if (stderr) errorDetails += 'StdErr: ' + stderr + ' | ';
                 if (stdout) errorDetails += 'StdOut: ' + stdout;
 
-                // Send the error back to the server.
-                finish('healthError', false, null, errorDetails);
+                // Send the error back to the server (kept short).
+                finish('healthError', false, null, errorDetails.substring(0, 1500));
             }
         });
     } catch (ex) {

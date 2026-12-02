@@ -1,8 +1,8 @@
 {
   "name": "HW Health",
   "shortName": "hwhealth",
-  "version": "1.1.0",
-  "author": " BarakShakel; enhanced by Tech-Werkz",
+  "version": "1.1.2",
+  "author": "Tech-Werkz",
   "description": "Advanced hardware health monitoring plugin.",
   "hasAdminPanel": false,
   "homepage": "https://github.com/Tech-Werkz/MeshCentral-HWHealth",
