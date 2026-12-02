@@ -68,7 +68,7 @@ function consoleaction(args, rights, sessionid, parent) {
 
 /**
  * Executes a PowerShell script synchronously using waitExit().
- * The script is written to a temp .ps1 file and run with -File, because very long
+ * The script is written to a temp .ps1 file and run from there, because very long
  * -Command strings (about 4 KB and up) get corrupted by the MeshAgent command line handling.
  */
 function runPowerShell(command, callback) {
@@ -84,7 +84,9 @@ function runPowerShell(command, callback) {
             fs = require('fs');
             tmpFile = workDir() + '\\hwhealth_' + Date.now() + '_' + Math.floor(Math.random() * 1000000000) + '.ps1';
             fs.writeFileSync(tmpFile, command);
-            psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmpFile];
+            // -Command with the script path in single quotes, not -File: the MeshAgent does not quote its arguments, so a path
+            // with a space (C:\Program Files\...) is cut at the space by -File, while PowerShell joins what follows -Command back together.
+            psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '" + psq(tmpFile) + "'"];
         } catch (e) {
             tmpFile = null;
             if (command.length > 3500) {
@@ -98,7 +100,7 @@ function runPowerShell(command, callback) {
         var child = require('child_process').execFile(
             process.env['windir'] + '\\system32\\WindowsPowerShell\\v1.0\\powershell.exe',
             psArgs,
-            { cwd: workDir() },
+            { cwd: process.env['windir'] },
             function(err, stdout, stderr) {
                 Xerr = err;
                 Xstdout = stdout;
